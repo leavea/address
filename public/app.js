@@ -15,8 +15,13 @@
   };
 
   const state = {
+    mode: "api", // api | static
+    stopShards: 32,
     cities: [],
+    citiesByIndex: [],
     cityMap: new Map(),
+    originCache: new Map(),
+    stopShardCache: new Map(),
     originCity: "北京",
     maxMinutes: 180,
     category: "all", // all | highspeed | regular
@@ -145,6 +150,337 @@
     return resp.json();
   }
 
+  function haversineKm(lat1, lng1, lat2, lng2) {
+    const r = 6371.0;
+    const toRad = Math.PI / 180;
+    const p1 = lat1 * toRad;
+    const p2 = lat2 * toRad;
+    const dp = (lat2 - lat1) * toRad;
+    const dl = (lng2 - lng1) * toRad;
+    const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+    return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  function fmtTod(tod) {
+    const m = ((tod % 1440) + 1440) % 1440;
+    return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  }
+
+  function parseHhmmToMin(val) {
+    if (!val) return null;
+    const parts = val.trim().split(":");
+    if (parts.length !== 2) return null;
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 24 || m < 0 || m >= 60) return null;
+    return h * 60 + m;
+  }
+
+  function getTimeBucket(minutes) {
+    if (minutes <= 60) return "<=1h";
+    if (minutes <= 120) return "1-2h";
+    if (minutes <= 180) return "2-3h";
+    if (minutes <= 300) return "3-5h";
+    if (minutes <= 480) return "5-8h";
+    return "8h+";
+  }
+
+  function fnv1aShard(tripId, numShards) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < tripId.length; i++) {
+      const code = tripId.charCodeAt(i);
+      if (code < 0x80) {
+        h ^= code;
+        h = Math.imul(h, 0x01000193) >>> 0;
+      } else {
+        const bytes = new TextEncoder().encode(tripId[i]);
+        for (const b of bytes) {
+          h ^= b;
+          h = Math.imul(h, 0x01000193) >>> 0;
+        }
+      }
+    }
+    return h % numShards;
+  }
+
+  async function loadStaticOrigin(cityName, signal) {
+    if (state.originCache.has(cityName)) {
+      return state.originCache.get(cityName);
+    }
+    const cityMeta = state.cityMap.get(cityName);
+    if (!cityMeta || !cityMeta.key) {
+      throw new Error(`未找到出发城市：${cityName}`);
+    }
+    const data = await apiGet(`./static-data/origins/${cityMeta.key}.json`, signal);
+    state.originCache.set(cityName, data);
+    return data;
+  }
+
+  async function loadStaticStopShard(shardId) {
+    if (state.stopShardCache.has(shardId)) {
+      return state.stopShardCache.get(shardId);
+    }
+    const shardName = String(shardId).padStart(2, "0");
+    const data = await apiGet(`./static-data/stops/${shardName}.json`);
+    state.stopShardCache.set(shardId, data);
+    return data;
+  }
+
+  function compileSegmentFilter(query) {
+    const maxMin = query.max_minutes ? Number(query.max_minutes) : 0;
+    const typeList = query.types
+      ? query.types.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean)
+      : null;
+    const typeSet = typeList && typeList.length > 0 && typeList.length < 8 ? new Set(typeList) : null;
+    const cat = !typeSet && (query.category === "highspeed" || query.category === "regular") ? query.category : null;
+    const depFromMin = parseHhmmToMin(query.dep_from);
+    const depToMin = parseHhmmToMin(query.dep_to);
+
+    return (seg, typesTable) => {
+      // seg: [toIdx, tripIdx, fromStIdx, toStIdx, typeIdx, isHs, fromSeq, toSeq, depTod, arrTod, durMin, dayDiff, stopsBetween]
+      if (maxMin > 0 && seg[10] > maxMin) return false;
+      if (typeSet && !typeSet.has(typesTable[seg[4]])) return false;
+      if (cat === "highspeed" && seg[5] !== 1) return false;
+      if (cat === "regular" && seg[5] !== 0) return false;
+      if (depFromMin !== null && seg[8] < depFromMin) return false;
+      if (depToMin !== null && seg[8] > depToMin) return false;
+      return true;
+    };
+  }
+
+  async function fetchReachable(queryObj, signal) {
+    if (state.mode === "api") {
+      const qs = new URLSearchParams(queryObj);
+      return apiGet(`./api/reachable?${qs.toString()}`, signal);
+    }
+
+    const bundle = await loadStaticOrigin(queryObj.city, signal);
+    const matchSeg = compileSegmentFilter(queryObj);
+    const typesTable = bundle.types;
+    const stNames = bundle.st;
+    const trTable = bundle.tr;
+    const origin = bundle.origin;
+    const oLat = origin.lat;
+    const oLng = origin.lng;
+
+    const agg = new Map();
+    for (const seg of bundle.segs) {
+      if (!matchSeg(seg, typesTable)) continue;
+      const toIdx = seg[0];
+      const tripPair = trTable[seg[1]];
+      const tripId = tripPair[0];
+      const trainCode = tripPair[1];
+      const trainType = typesTable[seg[4]];
+      const cat = seg[5] === 1 ? "highspeed" : "regular";
+      const dur = seg[10];
+
+      let entry = agg.get(toIdx);
+      if (!entry) {
+        entry = {
+          min_minutes: dur,
+          hs_min_minutes: cat === "highspeed" ? dur : null,
+          reg_min_minutes: cat === "regular" ? dur : null,
+          trips_all: new Set([tripId]),
+          trips_hs: cat === "highspeed" ? new Set([tripId]) : new Set(),
+          trips_reg: cat === "regular" ? new Set([tripId]) : new Set(),
+          fastest_train: {
+            train_code: trainCode,
+            train_type: trainType,
+            category: cat,
+            from_station: stNames[seg[2]],
+            to_station: stNames[seg[3]],
+            depart_time: fmtTod(seg[8]),
+            arrive_time: fmtTod(seg[9]),
+            duration_minutes: dur,
+            day_diff: seg[11]
+          }
+        };
+        agg.set(toIdx, entry);
+      } else {
+        entry.trips_all.add(tripId);
+        if (cat === "highspeed") {
+          entry.trips_hs.add(tripId);
+          if (entry.hs_min_minutes === null || dur < entry.hs_min_minutes) {
+            entry.hs_min_minutes = dur;
+          }
+        } else {
+          entry.trips_reg.add(tripId);
+          if (entry.reg_min_minutes === null || dur < entry.reg_min_minutes) {
+            entry.reg_min_minutes = dur;
+          }
+        }
+        if (dur < entry.min_minutes) {
+          entry.min_minutes = dur;
+          entry.fastest_train = {
+            train_code: trainCode,
+            train_type: trainType,
+            category: cat,
+            from_station: stNames[seg[2]],
+            to_station: stNames[seg[3]],
+            depart_time: fmtTod(seg[8]),
+            arrive_time: fmtTod(seg[9]),
+            duration_minutes: dur,
+            day_diff: seg[11]
+          };
+        }
+      }
+    }
+
+    const destinations = [];
+    const provinces = new Set();
+    let hsDests = 0;
+    let regDests = 0;
+
+    for (const [toIdx, entry] of agg.entries()) {
+      const destInfo = state.citiesByIndex[toIdx];
+      if (!destInfo) continue;
+      if (destInfo.province) provinces.add(destInfo.province);
+      if (entry.hs_min_minutes !== null) hsDests += 1;
+      if (entry.reg_min_minutes !== null) regDests += 1;
+
+      const distKm =
+        oLat != null && oLng != null && destInfo.lat != null && destInfo.lng != null
+          ? Math.round(haversineKm(oLat, oLng, destInfo.lat, destInfo.lng) * 10) / 10
+          : null;
+
+      destinations.push({
+        city: destInfo.name,
+        province: destInfo.province,
+        pinyin: destInfo.pinyin,
+        lat: destInfo.lat,
+        lng: destInfo.lng,
+        distance_km: distKm,
+        min_minutes: entry.min_minutes,
+        hs_min_minutes: entry.hs_min_minutes,
+        reg_min_minutes: entry.reg_min_minutes,
+        train_count: entry.trips_all.size,
+        hs_train_count: entry.trips_hs.size,
+        reg_train_count: entry.trips_reg.size,
+        time_bucket: getTimeBucket(entry.min_minutes),
+        fastest_train: entry.fastest_train
+      });
+    }
+
+    destinations.sort(
+      (a, b) => a.min_minutes - b.min_minutes || b.train_count - a.train_count || a.city.localeCompare(b.city)
+    );
+
+    const fastest = destinations.length
+      ? { city: destinations[0].city, min_minutes: destinations[0].min_minutes }
+      : null;
+    let farthest = null;
+    for (const d of destinations) {
+      if (d.distance_km != null && (!farthest || d.distance_km > farthest.distance_km)) {
+        farthest = { city: d.city, distance_km: d.distance_km, min_minutes: d.min_minutes };
+      }
+    }
+
+    return {
+      origin,
+      summary: {
+        total_destinations: destinations.length,
+        highspeed_destinations: hsDests,
+        regular_destinations: regDests,
+        provinces_count: provinces.size,
+        fastest_destination: fastest,
+        farthest_destination: farthest
+      },
+      destinations
+    };
+  }
+
+  async function fetchTrains(queryObj, signal) {
+    if (state.mode === "api") {
+      const qs = new URLSearchParams(queryObj);
+      return apiGet(`./api/trains?${qs.toString()}`, signal);
+    }
+
+    const destMeta = state.cityMap.get(queryObj.to_city);
+    if (!destMeta) throw new Error("出发或目的城市不存在");
+
+    const bundle = await loadStaticOrigin(queryObj.from_city, signal);
+    const matchSeg = compileSegmentFilter(queryObj);
+    const typesTable = bundle.types;
+    const stNames = bundle.st;
+    const trTable = bundle.tr;
+    const targetIdx = destMeta.idx;
+
+    const trains = [];
+    for (const seg of bundle.segs) {
+      if (seg[0] !== targetIdx || !matchSeg(seg, typesTable)) continue;
+      const tripPair = trTable[seg[1]];
+      trains.push({
+        trip_id: tripPair[0],
+        train_code: tripPair[1],
+        train_type: typesTable[seg[4]],
+        category: seg[5] === 1 ? "highspeed" : "regular",
+        from_seq: seg[6],
+        to_seq: seg[7],
+        from_station: stNames[seg[2]],
+        to_station: stNames[seg[3]],
+        depart_minutes: seg[8],
+        arrive_minutes: seg[9],
+        depart_time: fmtTod(seg[8]),
+        arrive_time: fmtTod(seg[9]),
+        duration_minutes: seg[10],
+        day_diff: seg[11],
+        stops_between: seg[12]
+      });
+    }
+
+    trains.sort(
+      (a, b) =>
+        a.duration_minutes - b.duration_minutes ||
+        a.depart_minutes - b.depart_minutes ||
+        a.train_code.localeCompare(b.train_code)
+    );
+
+    const o = bundle.origin;
+    const distKm =
+      o.lat != null && o.lng != null && destMeta.lat != null && destMeta.lng != null
+        ? Math.round(haversineKm(o.lat, o.lng, destMeta.lat, destMeta.lng) * 10) / 10
+        : null;
+
+    return {
+      from_city: queryObj.from_city,
+      to_city: queryObj.to_city,
+      distance_km: distKm,
+      count: trains.length,
+      trains
+    };
+  }
+
+  async function fetchTrainStops(tripId) {
+    if (state.mode === "api") {
+      return apiGet(`./api/train_stops?trip_id=${encodeURIComponent(tripId)}`);
+    }
+    const shardId = fnv1aShard(tripId, state.stopShards || 32);
+    const shard = await loadStaticStopShard(shardId);
+    const rec = shard[tripId];
+    if (!rec) {
+      throw new Error(`未找到车次：${tripId}`);
+    }
+    return {
+      trip_id: tripId,
+      train_code: rec.c,
+      train_type: rec.t,
+      category: rec.cat,
+      origin_station: rec.o,
+      dest_station: rec.d,
+      stops: (rec.s || []).map((row) => ({
+        seq: row[0],
+        station_name: row[1],
+        city_name: row[2],
+        arrive_time: row[3],
+        depart_time: row[4],
+        stay_minutes: row[5],
+        day_diff: row[6],
+        lat: row[7],
+        lng: row[8]
+      }))
+    };
+  }
+
   function renderHotCities() {
     const available = HOT_CITIES.filter((c) => state.cityMap.has(c));
     el.hotCities.innerHTML = available
@@ -202,27 +538,29 @@
     });
   }
 
-  function buildQueryParams() {
-    const params = new URLSearchParams();
-    params.set("city", state.originCity);
-    if (state.maxMinutes > 0) {
-      params.set("max_minutes", String(state.maxMinutes));
+  function applyActiveFilters(query, includeMaxMinutes = true) {
+    if (includeMaxMinutes && state.maxMinutes > 0) {
+      query.max_minutes = String(state.maxMinutes);
     }
     if (state.selectedTypes.size > 0 && state.selectedTypes.size < 8) {
       if (state.category === "highspeed" || state.category === "regular") {
-        params.set("category", state.category);
+        query.category = state.category;
       } else {
-        params.set("types", [...state.selectedTypes].join(","));
+        query.types = [...state.selectedTypes].join(",");
       }
     } else if (state.category === "highspeed" || state.category === "regular") {
-      params.set("category", state.category);
+      query.category = state.category;
     }
     if (state.departWindow) {
       const [depFrom, depTo] = state.departWindow.split("-");
-      if (depFrom) params.set("dep_from", depFrom);
-      if (depTo) params.set("dep_to", depTo);
+      if (depFrom) query.dep_from = depFrom;
+      if (depTo) query.dep_to = depTo;
     }
-    return params;
+    return query;
+  }
+
+  function buildQueryParams() {
+    return applyActiveFilters({ city: state.originCity }, true);
   }
 
   async function loadReachable({ autoCloseDrawer = true } = {}) {
@@ -237,8 +575,8 @@
     }
 
     try {
-      const params = buildQueryParams();
-      const data = await apiGet(`/api/reachable?${params.toString()}`, controller.signal);
+      const query = buildQueryParams();
+      const data = await fetchReachable(query, controller.signal);
       state.reachableData = data;
       state.activeTrainRoute = null;
 
@@ -392,7 +730,7 @@
       return;
     }
     try {
-      const geoJson = await apiGet("/vendor/china.json");
+      const geoJson = await apiGet("./vendor/china.json");
       echarts.registerMap("china", geoJson);
       state.geoLoaded = true;
       state.mapChart = echarts.init(el.mapContainer);
@@ -698,24 +1036,8 @@
     el.drawerTrainList.innerHTML = `<div class="empty-state">正在加载直达车次...</div>`;
 
     try {
-      const params = new URLSearchParams();
-      params.set("from_city", state.originCity);
-      params.set("to_city", destCity);
-      if (state.maxMinutes > 0) params.set("max_minutes", String(state.maxMinutes));
-      if (state.selectedTypes.size > 0 && state.selectedTypes.size < 8) {
-        if (state.category === "highspeed" || state.category === "regular") {
-          params.set("category", state.category);
-        } else {
-          params.set("types", [...state.selectedTypes].join(","));
-        }
-      }
-      if (state.departWindow) {
-        const [depFrom, depTo] = state.departWindow.split("-");
-        if (depFrom) params.set("dep_from", depFrom);
-        if (depTo) params.set("dep_to", depTo);
-      }
-
-      const data = await apiGet(`/api/trains?${params.toString()}`, controller.signal);
+      const query = applyActiveFilters({ from_city: state.originCity, to_city: destCity }, true);
+      const data = await fetchTrains(query, controller.signal);
       state.drawerTrains = data.trains || [];
 
       // Populate station pair filter
@@ -828,7 +1150,7 @@
         if (!stopsPanel.dataset.loaded) {
           stopsPanel.innerHTML = `<div style="font-size:12px;color:#64748b">正在加载经停时刻表...</div>`;
           try {
-            const detail = await apiGet(`/api/train_stops?trip_id=${encodeURIComponent(t.trip_id)}`);
+            const detail = await fetchTrainStops(t.trip_id);
             const stops = detail.stops || [];
             stopsPanel.dataset.loaded = "1";
             stopsPanel.dataset.coords = JSON.stringify(
@@ -973,25 +1295,11 @@
     const controller = new AbortController();
     state.abortProbe = controller;
     try {
-      const qsFiltered = new URLSearchParams({ from_city: state.originCity, to_city: candidate.name });
-      if (state.selectedTypes.size > 0 && state.selectedTypes.size < 8) {
-        if (state.category === "highspeed" || state.category === "regular") {
-          qsFiltered.set("category", state.category);
-        } else {
-          qsFiltered.set("types", [...state.selectedTypes].join(","));
-        }
-      }
-      if (state.departWindow) {
-        const [depFrom, depTo] = state.departWindow.split("-");
-        if (depFrom) qsFiltered.set("dep_from", depFrom);
-        if (depTo) qsFiltered.set("dep_to", depTo);
-      }
-
-      let res = await apiGet(`/api/trains?${qsFiltered.toString()}`, controller.signal);
+      const qFiltered = applyActiveFilters({ from_city: state.originCity, to_city: candidate.name }, false);
+      let res = await fetchTrains(qFiltered, controller.signal);
       let matchedWithCurrentMode = true;
       if (res.count === 0 && (state.category !== "all" || state.departWindow)) {
-        const qsAll = new URLSearchParams({ from_city: state.originCity, to_city: candidate.name });
-        const allRes = await apiGet(`/api/trains?${qsAll.toString()}`, controller.signal);
+        const allRes = await fetchTrains({ from_city: state.originCity, to_city: candidate.name }, controller.signal);
         if (allRes.count > 0) {
           res = allRes;
           matchedWithCurrentMode = false;
@@ -1308,6 +1616,25 @@
     });
   }
 
+  async function detectDataSource() {
+    try {
+      const resp = await fetch("./api/meta");
+      const ct = (resp.headers.get("content-type") || "").toLowerCase();
+      if (resp.ok && ct.includes("application/json")) {
+        const meta = await resp.json();
+        if (meta && meta.city_count != null) {
+          state.mode = "api";
+          return meta;
+        }
+      }
+    } catch (_) {}
+
+    state.mode = "static";
+    const meta = await apiGet("./static-data/meta.json");
+    state.stopShards = meta.stop_shards || 32;
+    return meta;
+  }
+
   async function bootstrap() {
     bindEvents();
     updateDurationUI();
@@ -1315,19 +1642,20 @@
     const mapReady = initMap();
 
     try {
-      const [meta, citiesResp] = await Promise.all([
-        apiGet("/api/meta"),
-        apiGet("/api/cities")
-      ]);
+      const meta = await detectDataSource();
+      const citiesResp = await apiGet(
+        state.mode === "api" ? "./api/cities" : "./static-data/cities.json"
+      );
 
       const tagDate = meta.gtfs_tag ? meta.gtfs_tag.replace(/^gtfs-/, "").slice(0, 8) : "";
       const datePretty = tagDate.length === 8
         ? `${tagDate.slice(0, 4)}-${tagDate.slice(4, 6)}-${tagDate.slice(6, 8)}`
         : meta.built_at?.slice(0, 10) || "本地";
       el.metaText.textContent = `数据 ${datePretty} · ${meta.city_count} 城 · ${meta.train_count} 车次`;
-      el.metaBadge.title = `数据源：${meta.source || "chinese-railway-gtfs"} (${meta.gtfs_tag || ""})\n车站：${meta.station_count} 座，直达城对：${meta.city_pair_count} 组`;
+      el.metaBadge.title = `模式：${state.mode === "api" ? "本地服务端" : "纯静态托管"}\n数据源：${meta.source || "chinese-railway-gtfs"} (${meta.gtfs_tag || ""})\n车站：${meta.station_count} 座，直达城对：${meta.city_pair_count} 组`;
 
       state.cities = citiesResp.cities || [];
+      state.citiesByIndex = state.cities;
       state.cityMap = new Map(state.cities.map((c) => [c.name, c]));
 
       if (!state.cityMap.has(state.originCity) && state.cities.length > 0) {

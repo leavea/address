@@ -16,16 +16,20 @@
 
 ```text
 address/
+├── .github/workflows/
+│   └── deploy-pages.yml      # GitHub Actions 自动构建并发布到 GitHub Pages
 ├── server.py                 # 零依赖 Python 3 本地 Web 服务（静态资源 + REST API）
 ├── scripts/
 │   ├── fetch_sources.py      # 下载公开 GTFS 数据、12306 车站表及离线地图资源
 │   ├── build_db.py           # 解析并构建本地 SQLite 时刻表数据库
+│   ├── export_static.py      # 导出分片 JSON 静态站点产物（dist/）
 │   └── update_data.py        # 一键拉取最新铁路数据并重建数据库
-├── data/
+├── data_fallback/            # CI 环境容错用的 12306 车站字典快照
+├── data/                     # 本地构建产物（gitignored）
 │   ├── raw/                  # 下载的原始 GTFS 压缩包与车站字典
 │   └── rail.db               # 构建后的本地 SQLite 数据库
 └── public/
-    ├── index.html            # 前端主页面
+    ├── index.html            # 前端主页面（兼容本地 API 与纯静态双模式）
     ├── styles.css            # 界面样式
     ├── app.js                # 交互筛选、地图渲染与车次详情抽屉
     └── vendor/               # 本地离线 ECharts 与中国 GeoJSON 底图
@@ -52,6 +56,21 @@ python3 server.py --port 8080
 ```
 
 启动后在浏览器打开：http://127.0.0.1:8080
+
+## GitHub Pages 纯静态托管（零服务器）
+
+本项目支持通过 GitHub Actions 自动导出分片静态 JSON 并托管到 GitHub Pages（总产物约 36 MB，单文件均小于 1.1 MB）：
+
+1. 在 GitHub 仓库打开 **Settings → Pages**，将 **Build and deployment → Source** 设为 **GitHub Actions**。
+2. 工作流 `.github/workflows/deploy-pages.yml` 会在每次推送 `main` 分支及每周一定时自动执行：拉取最新时刻表 → 构建 `rail.db` → 导出 `dist/` → 发布上线。
+3. 如需绑定自定义域名，在域名 DNS 添加 `CNAME` 指向 `leavea.github.io`，并在仓库 **Settings → Pages → Custom domain** 中填写域名并开启 **Enforce HTTPS** 即可。
+
+本地也可以手动导出并预览纯静态版本：
+
+```bash
+python3 scripts/export_static.py --out-dir dist
+python3 -m http.server 8090 --directory dist
+```
 
 ## 更新最新铁路时刻表数据
 

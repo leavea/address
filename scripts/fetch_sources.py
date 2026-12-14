@@ -11,12 +11,15 @@ Sources:
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 RAW_DIR = ROOT_DIR / "data" / "raw"
+FALLBACK_DIR = ROOT_DIR / "data_fallback"
 VENDOR_DIR = ROOT_DIR / "public" / "vendor"
 
 GTFS_LATEST_API = "https://api.github.com/repos/wensimehrp/chinese-railway-gtfs/releases/latest"
@@ -37,13 +40,12 @@ CHINA_GEO_URLS = [
 ]
 
 
-def curl_fetch_text(url: str, timeout: int = 30) -> str:
-    res = subprocess.run(
-        ["curl", "-fsSL", "--max-time", str(timeout), "-A", "Mozilla/5.0", url],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+def curl_fetch_text(url: str, timeout: int = 30, extra_headers: list[str] | None = None) -> str:
+    cmd = ["curl", "-fsSL", "--max-time", str(timeout), "-A", "Mozilla/5.0"]
+    for h in extra_headers or []:
+        cmd.extend(["-H", h])
+    cmd.append(url)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return res.stdout
 
 
@@ -104,7 +106,11 @@ def fetch_gtfs(force: bool = False) -> None:
 
     try:
         print(f"[check] querying latest release: {GTFS_LATEST_API}")
-        payload = json.loads(curl_fetch_text(GTFS_LATEST_API, timeout=25))
+        headers = []
+        gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+        if gh_token:
+            headers.append(f"Authorization: Bearer {gh_token}")
+        payload = json.loads(curl_fetch_text(GTFS_LATEST_API, timeout=25, extra_headers=headers))
         tag = payload.get("tag_name") or tag
         published_at = payload.get("published_at") or ""
         for asset in payload.get("assets", []):
@@ -148,12 +154,21 @@ def main() -> None:
     VENDOR_DIR.mkdir(parents=True, exist_ok=True)
 
     fetch_gtfs(force=args.force)
-    download_with_fallbacks(
-        [STATION_NAME_URL],
-        RAW_DIR / "station_name.js",
-        "12306 station_name.js",
-        force=args.force,
-    )
+    station_dest = RAW_DIR / "station_name.js"
+    try:
+        download_with_fallbacks(
+            [STATION_NAME_URL],
+            station_dest,
+            "12306 station_name.js",
+            force=args.force,
+        )
+    except Exception as exc:
+        fallback_station = FALLBACK_DIR / "station_name.js"
+        if fallback_station.exists():
+            print(f"[warn] Live station_name.js failed ({exc}); using fallback snapshot: {fallback_station}")
+            shutil.copy2(fallback_station, station_dest)
+        else:
+            raise
 
     if not args.data_only:
         download_with_fallbacks(
