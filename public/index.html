@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>中国铁路可达性地图 · 高铁与火车等时圈查询</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="top-bar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="3" width="16" height="14" rx="3" />
+            <path d="M4 11h16" />
+            <path d="M12 3v8" />
+            <circle cx="8" cy="14.5" r="1" fill="currentColor" />
+            <circle cx="16" cy="14.5" r="1" fill="currentColor" />
+            <path d="M8 17l-2.5 4" />
+            <path d="M16 17l2.5 4" />
+            <path d="M7 19.5h10" />
+          </svg>
+        </div>
+        <div>
+          <h1>中国铁路可达性地图</h1>
+          <p class="subtitle">选定出发城市 · 探索高铁与普速火车直达范围</p>
+        </div>
+      </div>
+
+      <div class="top-stats" id="topStats" aria-live="polite">
+        <div class="stat-pill">
+          <span class="stat-label">可达城市</span>
+          <strong class="stat-value" id="statTotal">-</strong>
+        </div>
+        <div class="stat-pill stat-pill-hs">
+          <span class="stat-label">高铁/动车</span>
+          <strong class="stat-value" id="statHs">-</strong>
+        </div>
+        <div class="stat-pill stat-pill-reg">
+          <span class="stat-label">普速火车</span>
+          <strong class="stat-value" id="statReg">-</strong>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">覆盖省区</span>
+          <strong class="stat-value" id="statProvinces">-</strong>
+        </div>
+      </div>
+
+      <div class="meta-badge" id="metaBadge" title="本地铁路时刻表数据信息">
+        <span class="meta-dot"></span>
+        <span id="metaText">加载数据信息...</span>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Left Control & Results Panel -->
+      <aside class="sidebar">
+        <!-- Origin City Selector -->
+        <section class="panel-card controls-card">
+          <div class="field-group">
+            <label class="field-label" for="citySearchInput">
+              <span>出发城市</span>
+              <span class="origin-stations-hint" id="originStationsHint"></span>
+            </label>
+            <div class="city-combobox">
+              <input
+                id="citySearchInput"
+                type="text"
+                placeholder="搜索出发城市/拼音/站名，如 上海 / sh / 虹桥"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button type="button" class="clear-btn" id="clearCityBtn" title="清空输入" hidden>&times;</button>
+              <div class="city-dropdown" id="cityDropdown" hidden></div>
+            </div>
+            <div class="hot-cities" id="hotCities"></div>
+          </div>
+
+          <!-- Duration Control -->
+          <div class="field-group">
+            <div class="field-label-row">
+              <label class="field-label" for="durationSlider">最大行程时间</label>
+              <strong class="duration-readout" id="durationReadout">3 小时以内</strong>
+            </div>
+            <input
+              id="durationSlider"
+              type="range"
+              min="30"
+              max="1440"
+              step="15"
+              value="180"
+            />
+            <div class="preset-chips" id="durationPresets">
+              <button type="button" class="chip" data-minutes="60">1小时</button>
+              <button type="button" class="chip" data-minutes="120">2小时</button>
+              <button type="button" class="chip active" data-minutes="180">3小时</button>
+              <button type="button" class="chip" data-minutes="300">5小时</button>
+              <button type="button" class="chip" data-minutes="480">8小时</button>
+              <button type="button" class="chip" data-minutes="720">12小时</button>
+              <button type="button" class="chip" data-minutes="0">不限</button>
+            </div>
+          </div>
+
+          <!-- Train Category & Types -->
+          <div class="field-group">
+            <div class="field-label-row">
+              <span class="field-label">车次类型</span>
+              <button type="button" class="link-btn" id="toggleAdvancedBtn">精细筛选 ▾</button>
+            </div>
+            <div class="segmented-control" id="categoryControl">
+              <button type="button" class="seg-btn active" data-category="all">全部车次</button>
+              <button type="button" class="seg-btn" data-category="highspeed">高铁动车</button>
+              <button type="button" class="seg-btn" data-category="regular">普速火车</button>
+            </div>
+
+            <div class="advanced-filters" id="advancedFilters" hidden>
+              <div class="type-checkboxes" id="typeCheckboxes">
+                <label class="type-tag"><input type="checkbox" value="G" checked /><span>G 高铁</span></label>
+                <label class="type-tag"><input type="checkbox" value="D" checked /><span>D 动车</span></label>
+                <label class="type-tag"><input type="checkbox" value="C" checked /><span>C 城际</span></label>
+                <label class="type-tag"><input type="checkbox" value="S" checked /><span>S 市域</span></label>
+                <label class="type-tag"><input type="checkbox" value="Z" checked /><span>Z 直达</span></label>
+                <label class="type-tag"><input type="checkbox" value="N" checked /><span>N 特快</span></label>
+                <label class="type-tag"><input type="checkbox" value="V" checked /><span>V 普快</span></label>
+                <label class="type-tag"><input type="checkbox" value="O" checked /><span>其他</span></label>
+              </div>
+              <div class="depart-window">
+                <span class="sub-label">出发时段</span>
+                <select id="departWindowSelect">
+                  <option value="">全天 (00:00 - 24:00)</option>
+                  <option value="05:00-09:00">清晨早班 (05:00 - 09:00)</option>
+                  <option value="09:00-12:00">上午出发 (09:00 - 12:00)</option>
+                  <option value="12:00-18:00">下午出发 (12:00 - 18:00)</option>
+                  <option value="18:00-23:59">晚间出发 (18:00 - 24:00)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Reachable Cities List -->
+        <section class="panel-card list-card">
+          <div class="list-toolbar">
+            <input
+              id="destFilterInput"
+              type="text"
+              placeholder="筛选下方可达城市或省份..."
+              autocomplete="off"
+            />
+            <select id="sortSelect" title="排序方式">
+              <option value="duration">最快到达</option>
+              <option value="trains">车次最多</option>
+              <option value="hs_duration">高铁最快</option>
+              <option value="reg_duration">普速最快</option>
+              <option value="distance">距离最远</option>
+            </select>
+          </div>
+
+          <div class="list-meta-bar" id="listMetaBar">
+            <span>等待选择城市...</span>
+          </div>
+
+          <div class="destination-list" id="destinationList">
+            <div class="empty-state">请选择出发城市开始探索</div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Right Map Stage -->
+      <section class="map-stage">
+        <div id="mapContainer" class="map-container"></div>
+
+        <!-- Floating Map Controls -->
+        <div class="map-controls">
+          <button type="button" class="map-btn" id="btnFocusReachable" title="缩放至当前可达范围">聚焦范围</button>
+          <button type="button" class="map-btn" id="btnResetChina" title="恢复全国视图">全国视图</button>
+          <button type="button" class="map-btn active" id="btnToggleLines" title="显示或隐藏航线连接">连线</button>
+          <button type="button" class="map-btn active" id="btnToggleLabels" title="显示或隐藏城市名称">标签</button>
+        </div>
+
+        <!-- Floating Time Bucket Legend -->
+        <div class="map-legend">
+          <div class="legend-title">最短耗时图例</div>
+          <div class="legend-items">
+            <span class="legend-item"><i style="background:#059669"></i>≤1h</span>
+            <span class="legend-item"><i style="background:#0891b2"></i>1-2h</span>
+            <span class="legend-item"><i style="background:#2563eb"></i>2-3h</span>
+            <span class="legend-item"><i style="background:#d97706"></i>3-5h</span>
+            <span class="legend-item"><i style="background:#dc2626"></i>5-8h</span>
+            <span class="legend-item"><i style="background:#7c3aed"></i>8h+</span>
+          </div>
+        </div>
+
+        <!-- Loading Indicator Overlay -->
+        <div class="map-loading" id="mapLoading" hidden>
+          <div class="spinner"></div>
+          <span>正在计算直达车次...</span>
+        </div>
+
+        <!-- Train Detail Slide-over Drawer -->
+        <aside class="detail-drawer" id="detailDrawer" hidden aria-label="直达车次明细">
+          <div class="drawer-header">
+            <div>
+              <div class="drawer-route">
+                <span id="drawerFromCity">-</span>
+                <span class="route-arrow">→</span>
+                <span id="drawerToCity">-</span>
+              </div>
+              <div class="drawer-sub" id="drawerSummary">-</div>
+            </div>
+            <div class="drawer-header-actions">
+              <button type="button" class="btn-secondary btn-sm" id="btnSwitchOrigin" title="将目的城市设为新的出发城市">
+                设为出发地
+              </button>
+              <button type="button" class="icon-close-btn" id="btnCloseDrawer" title="关闭面板">&times;</button>
+            </div>
+          </div>
+
+          <div class="drawer-filters">
+            <select id="drawerStationFilter" title="按车站筛选">
+              <option value="">全部同城车站</option>
+            </select>
+            <select id="drawerSortSelect" title="车次排序">
+              <option value="duration">按耗时最短</option>
+              <option value="depart">按发车最早</option>
+              <option value="arrive">按到达最早</option>
+            </select>
+            <div class="drawer-pills" id="drawerTypePills">
+              <button type="button" class="mini-pill active" data-cat="all">全部</button>
+              <button type="button" class="mini-pill" data-cat="highspeed">高铁动车</button>
+              <button type="button" class="mini-pill" data-cat="regular">普速</button>
+            </div>
+          </div>
+
+          <div class="drawer-body" id="drawerTrainList"></div>
+        </aside>
+      </section>
+    </main>
+  </div>
+
+  <script src="/vendor/echarts.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
