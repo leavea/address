@@ -33,6 +33,8 @@
     showLabels: true,
     reachableData: null,
     selectedDestCity: null,
+    drawerDirection: "outbound", // outbound | return
+    drawerBypassFilters: false,
     drawerTrains: [],
     drawerCategory: "all",
     drawerSort: "duration",
@@ -82,7 +84,9 @@
     detailDrawer: document.getElementById("detailDrawer"),
     drawerFromCity: document.getElementById("drawerFromCity"),
     drawerToCity: document.getElementById("drawerToCity"),
+    drawerDirectionBadge: document.getElementById("drawerDirectionBadge"),
     drawerSummary: document.getElementById("drawerSummary"),
+    btnToggleReturn: document.getElementById("btnToggleReturn"),
     btnSwitchOrigin: document.getElementById("btnSwitchOrigin"),
     btnCloseDrawer: document.getElementById("btnCloseDrawer"),
     drawerStationFilter: document.getElementById("drawerStationFilter"),
@@ -586,6 +590,7 @@
       renderMap();
 
       if (!autoCloseDrawer && state.selectedDestCity) {
+        state.drawerBypassFilters = false;
         loadTrainsForDestination(state.selectedDestCity);
       }
     } catch (err) {
@@ -1008,6 +1013,8 @@
 
   function selectDestination(destCity) {
     state.selectedDestCity = destCity;
+    state.drawerDirection = "outbound";
+    state.drawerBypassFilters = false;
     state.activeTrainRoute = null;
     state.drawerCategory = "all";
     state.drawerStationFilter = "";
@@ -1018,6 +1025,8 @@
 
   function closeDrawer() {
     state.selectedDestCity = null;
+    state.drawerDirection = "outbound";
+    state.drawerBypassFilters = false;
     state.activeTrainRoute = null;
     el.detailDrawer.hidden = true;
     renderDestinationList();
@@ -1029,16 +1038,33 @@
     const controller = new AbortController();
     state.abortTrains = controller;
 
+    const isReturn = state.drawerDirection === "return";
+    const fromCity = isReturn ? destCity : state.originCity;
+    const toCity = isReturn ? state.originCity : destCity;
+
     el.detailDrawer.hidden = false;
-    el.drawerFromCity.textContent = state.originCity;
-    el.drawerToCity.textContent = destCity;
+    el.drawerFromCity.textContent = fromCity;
+    el.drawerToCity.textContent = toCity;
+    el.drawerDirectionBadge.textContent = isReturn ? "返程" : "去程";
+    el.drawerDirectionBadge.classList.toggle("is-return", isReturn);
+    el.btnToggleReturn.textContent = isReturn ? "⇄ 查看去程" : "⇄ 查看返程";
+    el.btnToggleReturn.classList.toggle("active", isReturn);
+    el.btnToggleReturn.title = isReturn
+      ? `切回去程：${state.originCity} → ${destCity}`
+      : `查看返程：${destCity} → ${state.originCity}`;
+    el.btnSwitchOrigin.title = `将「${destCity}」设为新的出发城市`;
+
     el.drawerSummary.textContent = "加载车次中...";
     el.drawerTrainList.innerHTML = `<div class="empty-state">正在加载直达车次...</div>`;
 
     try {
-      const query = applyActiveFilters({ from_city: state.originCity, to_city: destCity }, true);
+      const query = state.drawerBypassFilters
+        ? { from_city: fromCity, to_city: toCity }
+        : applyActiveFilters({ from_city: fromCity, to_city: toCity }, true);
       const data = await fetchTrains(query, controller.signal);
       state.drawerTrains = data.trains || [];
+      state.drawerCategory = "all";
+      state.drawerStationFilter = "";
 
       // Populate station pair filter
       const pairSet = new Set();
@@ -1062,12 +1088,55 @@
         ? Math.min(...state.drawerTrains.map((t) => t.duration_minutes))
         : null;
       const distStr = data.distance_km != null ? `直线约 ${Math.round(data.distance_km)} km · ` : "";
-      el.drawerSummary.textContent = `${distStr}共 ${state.drawerTrains.length} 趟（高铁动车 ${hsCount} / 普速 ${regCount}）${minDur != null ? ` · 最快 ${formatDuration(minDur)}` : ""}`;
+      const bypassTag = state.drawerBypassFilters ? " · 已放宽全部条件" : "";
+      el.drawerSummary.textContent = `${distStr}共 ${state.drawerTrains.length} 趟（高铁动车 ${hsCount} / 普速 ${regCount}）${minDur != null ? ` · 最快 ${formatDuration(minDur)}` : ""}${bypassTag}`;
+
+      if (state.drawerTrains.length === 0 && !state.drawerBypassFilters) {
+        await renderEmptyDrawerWithFallback(fromCity, toCity, destCity, isReturn, controller.signal);
+        return;
+      }
 
       renderDrawerTrains();
     } catch (err) {
       if (err.name === "AbortError") return;
       el.drawerTrainList.innerHTML = `<div class="empty-state">加载失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function renderEmptyDrawerWithFallback(fromCity, toCity, destCity, isReturn, signal) {
+    const hasFilter =
+      state.maxMinutes > 0 || state.category !== "all" || Boolean(state.departWindow);
+    if (!hasFilter) {
+      el.drawerTrainList.innerHTML = `<div class="empty-state">${escapeHtml(fromCity)} 暂无直达 ${escapeHtml(toCity)} 的车次</div>`;
+      return;
+    }
+
+    try {
+      const allData = await fetchTrains({ from_city: fromCity, to_city: toCity }, signal);
+      if (!allData.trains || allData.trains.length === 0) {
+        el.drawerTrainList.innerHTML = `<div class="empty-state">${escapeHtml(fromCity)} 暂无直达 ${escapeHtml(toCity)} 的车次</div>`;
+        return;
+      }
+      const minDur = Math.min(...allData.trains.map((t) => t.duration_minutes));
+      const dirLabel = isReturn ? "返程" : "直达";
+      el.drawerTrainList.innerHTML = `
+        <div class="empty-state">
+          <div>当前左侧筛选条件（时长 / 车型 / 时段）下暂无${dirLabel}车次。</div>
+          <div style="margin-top:6px;font-size:12px;color:#475569">
+            ${escapeHtml(fromCity)} → ${escapeHtml(toCity)} 全部条件下共有 <strong>${allData.count}</strong> 趟${dirLabel}车次（最快 <strong>${formatDuration(minDur)}</strong>）。
+          </div>
+          <div class="empty-actions">
+            <button type="button" class="btn-primary-soft" id="btnShowUnfilteredDrawer">不限条件查看全部 ${allData.count} 趟</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("btnShowUnfilteredDrawer")?.addEventListener("click", () => {
+        state.drawerBypassFilters = true;
+        loadTrainsForDestination(destCity);
+      });
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      el.drawerTrainList.innerHTML = `<div class="empty-state">当前筛选条件下无直达车次</div>`;
     }
   }
 
@@ -1578,6 +1647,15 @@
     });
 
     el.btnCloseDrawer.addEventListener("click", closeDrawer);
+
+    el.btnToggleReturn.addEventListener("click", () => {
+      if (!state.selectedDestCity) return;
+      state.drawerDirection = state.drawerDirection === "return" ? "outbound" : "return";
+      state.drawerBypassFilters = false;
+      state.activeTrainRoute = null;
+      renderMap();
+      loadTrainsForDestination(state.selectedDestCity);
+    });
 
     el.btnSwitchOrigin.addEventListener("click", () => {
       if (state.selectedDestCity) {

@@ -203,15 +203,19 @@
         <!-- Train Detail Slide-over Drawer -->
         <aside class="detail-drawer" id="detailDrawer" hidden aria-label="直达车次明细">
           <div class="drawer-header">
-            <div>
+            <div class="drawer-title-wrap">
               <div class="drawer-route">
                 <span id="drawerFromCity">-</span>
                 <span class="route-arrow">→</span>
                 <span id="drawerToCity">-</span>
+                <span class="direction-badge" id="drawerDirectionBadge">去程</span>
               </div>
               <div class="drawer-sub" id="drawerSummary">-</div>
             </div>
             <div class="drawer-header-actions">
+              <button type="button" class="btn-secondary btn-sm btn-return-toggle" id="btnToggleReturn" title="查看返程直达车次">
+                ⇄ 查看返程
+              </button>
               <button type="button" class="btn-secondary btn-sm" id="btnSwitchOrigin" title="将目的城市设为新的出发城市">
                 设为出发地
               </button>

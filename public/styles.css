@@ -831,13 +831,34 @@ input[type="range"] {
   background: var(--surface-subtle);
 }
 
+.drawer-title-wrap {
+  min-width: 0;
+}
+
 .drawer-route {
   font-size: 17px;
   font-weight: 700;
   color: var(--text);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.direction-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-hover);
+  border: 1px solid #bfdbfe;
+}
+
+.direction-badge.is-return {
+  background: #ecfdf5;
+  color: #047857;
+  border-color: #a7f3d0;
 }
 
 .route-arrow {
@@ -877,6 +898,19 @@ input[type="range"] {
 .btn-sm {
   font-size: 12px;
   padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.btn-return-toggle.active {
+  background: #059669;
+  border-color: #059669;
+  color: #fff;
+}
+
+.btn-return-toggle.active:hover {
+  background: #047857;
+  border-color: #047857;
+  color: #fff;
 }
 
 .icon-close-btn {
