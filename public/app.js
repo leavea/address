@@ -17,6 +17,7 @@
   const state = {
     mode: "api", // api | static
     stopShards: 32,
+    dataVersion: "",
     cities: [],
     citiesByIndex: [],
     cityMap: new Map(),
@@ -141,8 +142,8 @@
     };
   }
 
-  async function apiGet(path, signal) {
-    const resp = await fetch(path, { signal });
+  async function apiGet(path, signal, extraOpts = {}) {
+    const resp = await fetch(path, { signal, ...extraOpts });
     if (!resp.ok) {
       let msg = `请求失败 (${resp.status})`;
       try {
@@ -207,6 +208,12 @@
     return h % numShards;
   }
 
+  function staticUrl(relPath) {
+    if (!state.dataVersion) return relPath;
+    const sep = relPath.includes("?") ? "&" : "?";
+    return `${relPath}${sep}v=${encodeURIComponent(state.dataVersion)}`;
+  }
+
   async function loadStaticOrigin(cityName, signal) {
     if (state.originCache.has(cityName)) {
       return state.originCache.get(cityName);
@@ -215,7 +222,7 @@
     if (!cityMeta || !cityMeta.key) {
       throw new Error(`未找到出发城市：${cityName}`);
     }
-    const data = await apiGet(`./static-data/origins/${cityMeta.key}.json`, signal);
+    const data = await apiGet(staticUrl(`./static-data/origins/${cityMeta.key}.json`), signal);
     state.originCache.set(cityName, data);
     return data;
   }
@@ -225,7 +232,7 @@
       return state.stopShardCache.get(shardId);
     }
     const shardName = String(shardId).padStart(2, "0");
-    const data = await apiGet(`./static-data/stops/${shardName}.json`);
+    const data = await apiGet(staticUrl(`./static-data/stops/${shardName}.json`));
     state.stopShardCache.set(shardId, data);
     return data;
   }
@@ -1708,8 +1715,9 @@
     } catch (_) {}
 
     state.mode = "static";
-    const meta = await apiGet("./static-data/meta.json");
+    const meta = await apiGet("./static-data/meta.json", undefined, { cache: "no-cache" });
     state.stopShards = meta.stop_shards || 32;
+    state.dataVersion = meta.built_at || meta.gtfs_tag || "";
     return meta;
   }
 
@@ -1722,7 +1730,7 @@
     try {
       const meta = await detectDataSource();
       const citiesResp = await apiGet(
-        state.mode === "api" ? "./api/cities" : "./static-data/cities.json"
+        state.mode === "api" ? "./api/cities" : staticUrl("./static-data/cities.json")
       );
 
       const tagDate = meta.gtfs_tag ? meta.gtfs_tag.replace(/^gtfs-/, "").slice(0, 8) : "";

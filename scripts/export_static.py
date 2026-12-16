@@ -34,6 +34,23 @@ def city_file_key(name: str) -> str:
     return hashlib.sha1(name.encode("utf-8")).hexdigest()[:10]
 
 
+def file_short_hash(path: Path) -> str:
+    return hashlib.sha1(path.read_bytes()).hexdigest()[:8]
+
+
+def inject_asset_versions(out_dir: Path) -> None:
+    index_path = out_dir / "index.html"
+    if not index_path.exists():
+        return
+    html = index_path.read_text(encoding="utf-8")
+    for rel in ("styles.css", "app.js", "vendor/echarts.min.js"):
+        target = out_dir / rel
+        if target.exists():
+            h = file_short_hash(target)
+            html = html.replace(f'"{rel}"', f'"{rel}?v={h}"').replace(f'"./{rel}"', f'"./{rel}?v={h}"')
+    index_path.write_text(html, encoding="utf-8")
+
+
 def export_static(out_dir: Path, cname: str = "") -> None:
     t0 = time.perf_counter()
     if not DB_PATH.exists():
@@ -280,6 +297,7 @@ def export_static(out_dir: Path, cname: str = "") -> None:
             max_stop_bytes = sz
 
     conn.close()
+    inject_asset_versions(out_dir)
 
     total_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
     elapsed = time.perf_counter() - t0
